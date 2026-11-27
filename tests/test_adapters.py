@@ -19,6 +19,12 @@ tests assert that each job shape produces the right API calls:
   - Page reel         -> video_reels start -> rupload -> finish PUBLISHED,
                          via format="reel" or auto-detected single video;
                          an image or two videos with format="reel" rejected
+  - Threads thread    -> thread_posts chain via reply_to_id, each post
+                         verified live; a mid-chain failure fails the job
+                         and the retry resumes without duplicating posts;
+                         a retry with no saved progress adopts the live
+                         first post by exact text; bad thread_posts and a
+                         single-item list are handled before/with one post
 
 Run: python3 tests/test_adapters.py
 """
@@ -287,6 +293,128 @@ def main():
         except mm.JobError:
             pass
     check("page reel with image / two videos rejected with JobError", True)
+
+    # ---- Threads thread chains (stateful fake) ----
+    class FakeThreads:
+        def __init__(self):
+            self.posts = {}       # post_id -> text
+            self.reply_of = {}    # post_id -> reply_to_id it was made with
+            self.containers = {}  # container_id -> (text, reply_to_id)
+            self.seq = 0
+            self.creates = 0
+            self.fail_on_create = None
+
+        def __call__(self, path, token, params=None, method="POST"):
+            params = dict(params or {})
+            CALLS.append(("threads", method, path, params))
+            if method == "GET":
+                if path in self.containers:
+                    return {"status": "FINISHED"}
+                if path in self.posts:
+                    return {"id": path, "text": self.posts[path]}
+                if path.endswith("/threads"):
+                    data = [{"id": pid, "text": t} for pid, t in
+                            list(self.posts.items())[::-1]]
+                    return {"data": data}
+                raise mm.JobError("fake: unknown GET " + path)
+            if path.endswith("/threads_publish"):
+                text, reply = self.containers[params["creation_id"]]
+                self.seq += 1
+                pid = f"post-{self.seq}"
+                self.posts[pid] = text
+                self.reply_of[pid] = reply
+                return {"id": pid}
+            if path.endswith("/threads"):
+                self.creates += 1
+                if self.fail_on_create == self.creates:
+                    raise mm.JobError("fake: simulated create failure")
+                self.seq += 1
+                cid = f"container-{self.seq}"
+                self.containers[cid] = (params.get("text", ""),
+                                        params.get("reply_to_id"))
+                return {"id": cid}
+            raise mm.JobError("fake: unknown POST " + path)
+
+    orig_threads = mm.threads_api
+
+    # Chain of 3: reply_to_id links, per-post verification, ids returned
+    fake = FakeThreads()
+    mm.threads_api = fake
+    CALLS.clear()
+    out = mm.publish_threads(
+        job(thread_posts=["Part one", "Part two", "Part three"]), "main")
+    check("threads chain returns 3 post ids",
+          isinstance(out, list) and len(out) == 3)
+    check("threads chain links replies in order",
+          fake.reply_of[out[0]] is None
+          and fake.reply_of[out[1]] == out[0]
+          and fake.reply_of[out[2]] == out[1])
+    gets = [c[2] for c in CALLS if c[0] == "threads" and c[1] == "GET"]
+    check("threads chain verifies every post live",
+          all(pid in gets for pid in out))
+
+    # Media attaches to the first post only
+    fake = FakeThreads()
+    mm.threads_api = fake
+    CALLS.clear()
+    mm.publish_threads(job(thread_posts=["One", "Two"],
+                           media=["https://x.test/p.png"]), "main")
+    c = creates("threads")
+    check("threads chain media only on first post",
+          c[0][3].get("image_url") == "https://x.test/p.png"
+          and "image_url" not in c[1][3]
+          and c[1][3].get("media_type") == "TEXT")
+
+    # Mid-chain failure: job fails, progress saved; retry resumes, no dupes
+    fake = FakeThreads()
+    fake.fail_on_create = 2
+    mm.threads_api = fake
+    j = job(thread_posts=["A", "B", "C"])
+    try:
+        mm.publish_threads(j, "main")
+        raise SystemExit("mid-chain failure did NOT raise")
+    except mm.JobError:
+        check("threads chain mid-failure raises JobError", True)
+    saved = j.get("thread_progress", {}).get("threads:main", [])
+    check("threads chain failure saved 1 post of progress", len(saved) == 1)
+    fake.fail_on_create = None
+    out = mm.publish_threads(j, "main")
+    check("threads chain retry completes all 3 posts",
+          len(out) == 3 and len(fake.posts) == 3)
+    check("threads chain retry did not republish post 1",
+          out[0] == saved[0] and fake.creates == 4)
+
+    # Retry with no saved progress adopts the live first post by exact text
+    fake = FakeThreads()
+    fake.posts["post-pre"] = "Head text"
+    mm.threads_api = fake
+    out = mm.publish_threads(
+        job(thread_posts=["Head text", "Second"], attempts=1), "main")
+    check("threads chain retry adopts live head post",
+          out[0] == "post-pre" and fake.reply_of[out[1]] == "post-pre"
+          and fake.creates == 1)
+
+    # Invalid thread_posts rejected before any API call
+    fake = FakeThreads()
+    mm.threads_api = fake
+    for bad in (job(thread_posts=[]), job(thread_posts=["ok", "  "]),
+                job(thread_posts="not-a-list")):
+        try:
+            mm.publish_threads(bad, "main")
+            raise SystemExit("bad thread_posts was NOT rejected")
+        except mm.JobError:
+            pass
+    check("threads bad thread_posts rejected with JobError", True)
+    check("threads bad thread_posts made no API calls", fake.creates == 0)
+
+    # Single-item thread_posts behaves like a single post
+    fake = FakeThreads()
+    mm.threads_api = fake
+    out = mm.publish_threads(job(thread_posts=["Just one"]), "main")
+    check("threads single-item thread_posts returns one post id",
+          isinstance(out, str) and fake.creates == 1)
+
+    mm.threads_api = orig_threads
 
     # Page single photo still goes to /photos (regression)
     CALLS.clear()

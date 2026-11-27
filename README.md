@@ -52,7 +52,7 @@ small VM. That is MetaMux.
 - **File-based queue** - one JSON file per post (`queue/` → `done/` / `failed/`). No database, no web server, nothing to migrate. `ls` is your monitoring tool.
 - **Approval gate** - the daemon only publishes jobs with `"status": "approved"`. Drafts are never touched. A human (or an AI agent on their behalf) proposes content; a human approves; the daemon publishes. In production use, this gate is what made unattended publishing trustworthy.
 - **Multi-account mux** - define as many account sets as you like in `accounts.json`. A target is `"<platform>:<alias>"` (`page:main`, `ig:studio`, `threads:main`, ...), so one job can fan out across platforms *and* brands in a single run.
-- **Official APIs only** - Facebook Page posts, Reels, and Stories, Instagram container publishing (single image, carousel, Reels, and Stories) and Threads publishing (text, image, video), exactly the flows Meta documents. No scraping, no unofficial endpoints.
+- **Official APIs only** - Facebook Page posts, Reels, and Stories, Instagram container publishing (single image, carousel, Reels, and Stories) and Threads publishing (text, image, video, and chained thread series), exactly the flows Meta documents. No scraping, no unofficial endpoints.
 - **Failure semantics that respect the platform** - ordinary failures retry once, then move to `failed/`. Rate limits back the job off for 15 minutes *without* burning its attempts.
 - **Secrets stay secret** - tokens live in `accounts.json` (chmod 600, git-ignored) or in environment variables via `"env:VAR_NAME"` references. Nothing secret is ever logged.
 
@@ -117,6 +117,7 @@ walkthrough is in **[docs/SETUP-META-APP.md](docs/SETUP-META-APP.md)**.
 | `caption` | The exact text that will be published |
 | `media` | Media list. **Instagram & Threads require public URLs.** Facebook Pages accept public URLs *or* local file paths. |
 | `format` | Optional. `feed` (default), `reel`, or `story`. A single video is auto-detected as a Reel on Instagram and on a Facebook Page, and as a video post on Threads, even without this field; `reel` covers extension-less video URLs (on a Page it uses the three-phase `video_reels` upload, from a URL or a local file). `story` takes exactly one photo or video and publishes it as an Instagram Story or a Facebook Page Story - no caption, no stickers (the APIs offer neither), and Threads targets are rejected because Threads has no Stories |
+| `thread_posts` | Optional, Threads targets only. A list of 2+ texts published as a chained thread: the first post, then each next one as a reply to the previous (`reply_to_id`). Every post is verified live (GET) right after it publishes; if any post fails, the whole job fails and retries as a unit - published post ids are saved on the job (`thread_progress`), so a retry resumes the chain instead of duplicating it, and a retry that finds no saved progress adopts the live first post when its text matches exactly. `media` attaches to the first post only; the rest are text replies. A single-item list behaves like a plain text post. See `examples/job-thread.json` |
 | `targets` | Any mix of `page:<alias>`, `ig:<alias>`, `threads:<alias>`, plus `dryrun` for testing |
 | `publish_at` | ISO 8601 with timezone. The scheduler owns the clock - adapters publish "now" when a job falls due |
 | `status` | `draft` (never published) or `approved` (will publish when due) |
@@ -180,8 +181,11 @@ the right API calls - no network, no tokens.
   the Meta core: it needs its own OAuth flow and is subject to X's own
   API pricing.
 
+**v2.2 - Threads thread chains** ✅ *shipped*
+- `thread_posts` jobs publish chained Threads threads (reply_to_id),
+  with per-post live verification and duplicate-safe retries
+
 **Anytime**
-- Threads reply chains / thread series
 - Optional media hosting helper for local files (S3 / Drive public links)
 - Per-account rate-limit awareness
 

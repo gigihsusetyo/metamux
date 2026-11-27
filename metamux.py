@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""MetaMux 2.1 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
+"""MetaMux 2.2 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
 
-v2.1 completes the last roadmap item from the v1.x line: Facebook Page
+v2.2 adds Threads thread chains: a job with "thread_posts": [text, ...]
+publishes the posts as a reply chain (reply_to_id), verifying each post
+live after it lands, and a retry resumes the chain instead of duplicating
+it. v2.1 completes the last roadmap item from the v1.x line: Facebook Page
 Reels via the three-phase video_reels upload ("format": "reel", or any
 single-video Page job). v2.0 added Stories: "format": "story" publishes a
 single photo or video as
@@ -482,18 +485,13 @@ def publish_ig(job, alias):
     return str(out["id"])
 
 
-def publish_threads(job, alias):
-    """Threads: text-only post, or a single image/video post (public URL)."""
-    acc = get_account(alias)
-    user_id = acc.get("threads_user_id")
-    if not user_id:
-        raise ConfigError(f"account {alias!r}: 'threads_user_id' is not set")
-    token = account_token(acc, "threads_token", "graph_token")
-    if str(job.get("format", "")).lower() == "story":
-        raise JobError("threads: Threads has no Stories product - "
-                       "a story job cannot target Threads")
-    text = job.get("caption", "")
-    media = job.get("media", [])
+def _threads_publish_one(user_id, token, text, media, reply_to_id=None):
+    """Create and publish one Threads post; return the published post id.
+
+    Only the first media item is used (a public URL), exactly as Threads
+    posts have always worked here. reply_to_id chains the new post as a
+    reply to an already-published post.
+    """
     video = False
     if media:
         item = str(media[0])
@@ -506,6 +504,8 @@ def publish_threads(job, alias):
             params = {"media_type": "IMAGE", "image_url": item, "text": text}
     else:
         params = {"media_type": "TEXT", "text": text}
+    if reply_to_id:
+        params["reply_to_id"] = str(reply_to_id)
     container = threads_api(f"{user_id}/threads", token, params)
     creation_id = container["id"]
     if video:
@@ -516,6 +516,100 @@ def publish_threads(job, alias):
     out = threads_api(f"{user_id}/threads_publish", token,
                       {"creation_id": creation_id})
     return str(out["id"])
+
+
+def _threads_verify_post(token, post_id, expect_text=None):
+    """Live-verify a published Threads post: GET it back and require the
+    id (and the text, when the API returns one) to match what was sent."""
+    data = threads_api(str(post_id), token, {"fields": "id,text"},
+                       method="GET")
+    if str(data.get("id")) != str(post_id):
+        raise JobError(f"threads: post {post_id} could not be verified")
+    if expect_text is not None and data.get("text") is not None \
+            and str(data["text"]) != expect_text:
+        raise JobError(f"threads: post {post_id} text mismatch on verify")
+    return data
+
+
+def _publish_threads_chain(job, alias, user_id, token, texts):
+    """Publish a Threads thread: post 1, then each following post as a
+    reply to the previous one (reply_to_id), verifying every post live
+    right after it lands.
+
+    Any failure raises, so the whole job fails and retries as one unit -
+    never half a thread by design. A retry cannot duplicate the thread:
+    published post ids are recorded on the job (thread_progress), which
+    the runner saves back to the queue file whenever a job fails, and a
+    retry verifies and reuses those posts instead of republishing them.
+    If the daemon died mid-chain before that save could happen (say the
+    host was replaced), a retry with no recorded progress adopts the
+    already-live first post when its text matches exactly - the same
+    caption-identity rule the dedup guard relies on.
+    """
+    key = f"threads:{alias}"
+    progress = job.setdefault("thread_progress", {})
+    ids = [str(x) for x in (progress.get(key) or [])]
+    if len(ids) > len(texts):
+        raise JobError("threads: saved thread progress is longer than "
+                       "thread_posts - refusing to guess")
+    if not ids and (int(job.get("attempts", 0)) > 0 or job.get("last_error")):
+        recent = threads_api(f"{user_id}/threads", token,
+                             {"fields": "id,text", "limit": 10},
+                             method="GET")
+        for item in recent.get("data", []):
+            if str(item.get("text") or "") == texts[0]:
+                ids = [str(item["id"])]
+                progress[key] = list(ids)
+                break
+    media = job.get("media", [])
+    for i, text in enumerate(texts):
+        if i < len(ids):
+            _threads_verify_post(token, ids[i], text)
+            continue
+        pid = _threads_publish_one(user_id, token, text,
+                                   media if i == 0 else [],
+                                   reply_to_id=ids[i - 1] if i else None)
+        _threads_verify_post(token, pid, text)
+        ids.append(pid)
+        progress[key] = list(ids)
+    return ids
+
+
+def publish_threads(job, alias):
+    """Threads: a single text/image/video post, or a chained thread.
+
+    A job with "thread_posts": [text, text, ...] (2 or more items)
+    publishes a thread - see _publish_threads_chain. A single-item list
+    behaves like a plain text post with that text. Without the field,
+    "caption" is the post text, as before. Media attaches to the first
+    post of a thread; the following posts are text replies.
+    """
+    acc = get_account(alias)
+    user_id = acc.get("threads_user_id")
+    if not user_id:
+        raise ConfigError(f"account {alias!r}: 'threads_user_id' is not set")
+    token = account_token(acc, "threads_token", "graph_token")
+    if str(job.get("format", "")).lower() == "story":
+        raise JobError("threads: Threads has no Stories product - "
+                       "a story job cannot target Threads")
+    raw = job.get("thread_posts")
+    if raw is not None:
+        if not isinstance(raw, list) or not raw:
+            raise JobError("threads: 'thread_posts' must be a non-empty "
+                           "list of texts")
+        texts = []
+        for item in raw:
+            text = item.get("text") if isinstance(item, dict) else item
+            if not isinstance(text, str) or not text.strip():
+                raise JobError("threads: every 'thread_posts' item needs "
+                               "a non-empty text")
+            texts.append(text)
+        if len(texts) > 1:
+            return _publish_threads_chain(job, alias, user_id, token, texts)
+        return _threads_publish_one(user_id, token, texts[0],
+                                    job.get("media", []))
+    return _threads_publish_one(user_id, token, job.get("caption", ""),
+                                job.get("media", []))
 
 
 ADAPTERS = {

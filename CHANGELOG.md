@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.2 - 2026-11-27
+
+- **Threads thread chains** - a job with `"thread_posts": [text, text, ...]`
+  (2 or more items) publishes a chained thread on Threads targets: the
+  first post, then each following post as a reply to the previous one
+  (`reply_to_id`). Items may be plain strings or `{"text": ...}` objects.
+  The job's `media` attaches to the first post only; the rest are text
+  replies. A single-item list behaves like a plain text post.
+- **Per-post live verification** - every post in a chain is read back
+  (GET) right after it publishes, and the chain aborts if a post cannot
+  be verified. If any post fails, the whole job fails and retries as one
+  unit - a thread is never left half-published by design.
+- **Duplicate-safe retries** - published post ids are recorded on the job
+  (`thread_progress`) and saved with it on failure, so a retry verifies
+  and reuses the posts already live instead of republishing them. If the
+  daemon died mid-chain before that save, a retry with no recorded
+  progress adopts the already-live first post when its text matches
+  exactly. The chain result in `done/` is the list of post ids.
+- Single-post Threads jobs are unchanged. New example:
+  `examples/job-thread.json`; adapter tests cover the chain, the
+  mid-chain failure, the resume, and the head-post adoption.
+
 ## v2.1 - 2026-11-07
 
 - **Facebook Page Reels** - the roadmap item originally slated as v1.2,
