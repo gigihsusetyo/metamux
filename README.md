@@ -53,6 +53,7 @@ small VM. That is MetaMux.
 - **Approval gate** - the daemon only publishes jobs with `"status": "approved"`. Drafts are never touched. A human (or an AI agent on their behalf) proposes content; a human approves; the daemon publishes. In production use, this gate is what made unattended publishing trustworthy.
 - **Multi-account mux** - define as many account sets as you like in `accounts.json`. A target is `"<platform>:<alias>"` (`page:main`, `ig:studio`, `threads:main`, ...), so one job can fan out across platforms *and* brands in a single run.
 - **Official APIs only** - Facebook Page posts, Reels, and Stories, Instagram container publishing (single image, carousel, Reels, and Stories) and Threads publishing (text, image, video, and chained thread series), exactly the flows Meta documents. No scraping, no unofficial endpoints.
+- **Scenarios (v2.3)** - one install can serve several publishing setups: the classic JSON-file queue, or a Supabase table as the source (rows listed, claimed, published, marked live). Each scenario has its own folders and an optional accounts allowlist, and a per-scenario daemon lock guarantees two daemons never publish for the same brand at once. See [Scenarios](#scenarios) below.
 - **Failure semantics that respect the platform** - ordinary failures retry once, then move to `failed/`. Rate limits back the job off for 15 minutes *without* burning its attempts.
 - **Secrets stay secret** - tokens live in `accounts.json` (chmod 600, git-ignored) or in environment variables via `"env:VAR_NAME"` references. Nothing secret is ever logged.
 
@@ -122,6 +123,72 @@ walkthrough is in **[docs/SETUP-META-APP.md](docs/SETUP-META-APP.md)**.
 | `publish_at` | ISO 8601 with timezone. The scheduler owns the clock - adapters publish "now" when a job falls due |
 | `status` | `draft` (never published) or `approved` (will publish when due) |
 
+## Scenarios
+
+One install can serve several publishing setups. A scenario is a named
+profile in `accounts.json` under `"scenarios"`; when none are defined,
+MetaMux runs exactly as before - a single implicit `default` scenario on
+the JSON-file queue in `queue/`.
+
+```json
+{
+  "accounts": { "tni": { "...": "..." } },
+  "scenarios": {
+    "tni": {
+      "source": "supabase_table",
+      "account_alias": "tni",
+      "accounts": ["tni"],
+      "table": {
+        "supabase_url": "env:SUPABASE_URL",
+        "supabase_key": "env:SUPABASE_ANON_KEY",
+        "table": "tni_content",
+        "assets_table": "tni_content_assets",
+        "media_base_url": "https://<project>.supabase.co/storage/v1/object/public/metamux-media/"
+      }
+    }
+  }
+}
+```
+
+Run a scenario by name: `python3 metamux.py run tni`,
+`python3 metamux.py loop tni`, `python3 metamux.py list tni`. Once
+scenarios exist, a bare `run` / `loop` refuses to guess which one you
+meant - publishing the wrong brand's queue silently is worse than
+stopping.
+
+**Sources**
+
+- `"queue"` - the classic file queue. A scenario may override
+  `"queue_dir"`, `"done_dir"`, `"failed_dir"` (relative to the install,
+  or absolute) so two brands keep separate queues in one install.
+- `"supabase_table"` - the queue lives in a Supabase table, one row per
+  content item (the TNI Tangguh shape: `tni_content` + `tni_content_assets`;
+  see `examples/scenario-supabase-table.json`). Each round the daemon
+  fetches rows with status `antri` whose `publish_at` is due, claims each
+  one (`antri` → `scheduled`, only if it is still `antri` - a lost claim
+  race is skipped, never double-published), builds a job from the row
+  (`caption`, `format`, `channels` → targets, assets in slide order,
+  storage paths resolved against `media_base_url`), publishes it through
+  the same adapters, then marks the row `live`. A publishing failure marks
+  it `reschedule` for a human to look at; a rate limit / Supabase outage
+  puts it back to `antri` and backs it off for 15 minutes. Rows already
+  `scheduled` are never touched - that is the "job built, will publish by
+  hand" state. Status words (`pending`, `scheduled`, `live`, `failed`) and
+  the channel map are configurable in the `"table"` block; a channel with
+  no mapping (X goes via Buffer, not MetaMux) sends the row to
+  `reschedule` instead of publishing it somewhere wrong.
+
+**Guards**
+
+- `"accounts"` (optional) is an allowlist: a scenario may only publish
+  through those account aliases. A job naming another brand's alias fails
+  out like any other bad job.
+- **Daemon lock.** Every scenario takes a pid lock (`locks/`) for its
+  round, or for the lifetime of `loop`. A second daemon for the same
+  scenario is refused; a lock left by a dead process is reclaimed. Two
+  daemons publishing for one brand is how double-posts happen, so the
+  guard lives in code, not just in procedure.
+
 ## Run it as a service
 
 A ready-to-edit systemd unit ships in [`metamux.service`](metamux.service):
@@ -138,10 +205,12 @@ sudo systemctl enable --now metamux
 metamux.py            the whole scheduler (stdlib only)
 CHANGELOG.md          what changed in each version
 accounts.example.json config template - copy to accounts.json
-examples/             sample jobs
-queue/  done/  failed/  logs/    runtime state (git-ignored)
+examples/             sample jobs + a Supabase-table scenario block
+queue/  done/  failed/  logs/  locks/    runtime state (git-ignored)
 docs/                 setup guide + artwork
 tests/smoke_test.py   end-to-end dry-run test, no network needed
+tests/test_adapters.py  adapter + Threads-chain tests, no network needed
+tests/test_scenarios.py  scenario, lock + table-source tests, no network
 ```
 
 ## Test
@@ -149,13 +218,18 @@ tests/smoke_test.py   end-to-end dry-run test, no network needed
 ```bash
 python3 tests/smoke_test.py
 python3 tests/test_adapters.py
+python3 tests/test_scenarios.py
 ```
 
 The smoke test runs the real CLI in a temp folder: an approved `dryrun`
 job must land in `done/` with a result, and a `draft` job must stay
 untouched in `queue/`. The adapter tests stub the Meta APIs and assert
 that every job shape (image, Reel, carousel, Threads text/video) produces
-the right API calls - no network, no tokens.
+the right API calls - no network, no tokens. The scenario tests stub the
+Supabase table API and the dispatch layer and assert the v2.3 contract:
+scenario resolution and allowlists, per-scenario folders, the daemon
+lock (including stale-lock reclaim), and the table source's claim →
+publish → live / reschedule / back-to-antri status flow.
 
 ## Roadmap
 
@@ -184,6 +258,17 @@ the right API calls - no network, no tokens.
 **v2.2 - Threads thread chains** ✅ *shipped*
 - `thread_posts` jobs publish chained Threads threads (reply_to_id),
   with per-post live verification and duplicate-safe retries
+
+**v2.3 - Scenarios: one install, several publishing setups** ✅ *shipped*
+- Named scenario profiles in `accounts.json` (`"scenarios"`); `run` /
+  `loop` / `list` take an optional scenario name, and a bare run refuses
+  to guess once scenarios exist
+- `"supabase_table"` source: a Supabase table as the queue (rows listed,
+  claimed with compare-and-swap, published, marked live; failures to
+  `reschedule`, rate limits back to pending) - the TNI Tangguh shape
+- Per-scenario queue folders and an accounts allowlist per scenario
+- Per-scenario daemon lock, reclaimed when stale: two daemons never
+  publish for the same brand at once
 
 **Anytime**
 - Optional media hosting helper for local files (S3 / Drive public links)

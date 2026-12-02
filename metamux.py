@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""MetaMux 2.2 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
+"""MetaMux 2.3 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
+
+v2.3 adds scenarios: one install can serve several publishing setups.
+A scenario picks a source - the classic JSON-file queue ("queue", the
+default when accounts.json defines no scenarios) or a Supabase table
+("supabase_table", e.g. TNI Tangguh's tni_content: rows listed as antri,
+claimed, published, then marked live) - plus its own queue folders and an
+optional accounts allowlist, so a scenario can only publish through its
+own brand's accounts. A per-scenario daemon lock guarantees two daemons
+never publish for the same scenario at once (the double-post guard behind
+Dino's TNI procedure point 2).
 
 v2.2 adds Threads thread chains: a job with "thread_posts": [text, ...]
 publishes the posts as a reply chain (reply_to_id), verifying each post
@@ -21,9 +31,9 @@ and Threads API - no browser automation, no unofficial endpoints.
 Commands:
   init             create folders + a starter accounts.json from the example
   add <job.json>   enqueue a job file into queue/
-  list             show the queue
-  run              process the queue once
-  loop             daemon mode: process the queue every 60 seconds
+  list [scenario]  show the queue (or the pending rows of a table scenario)
+  run [scenario]   process the queue / table once
+  loop [scenario]  daemon mode: process every 60 seconds
   check            verify every configured account token (no secrets printed)
 
 The runner only executes jobs whose status is "approved" and whose
@@ -51,6 +61,7 @@ QUEUE = os.path.join(BASE, "queue")
 DONE = os.path.join(BASE, "done")
 FAILED = os.path.join(BASE, "failed")
 LOGS = os.path.join(BASE, "logs")
+LOCKS = os.path.join(BASE, "locks")
 PUBLISH_LOG = os.path.join(LOGS, "publish.log")
 CONFIG = os.path.join(BASE, "accounts.json")
 CONFIG_EXAMPLE = os.path.join(BASE, "accounts.example.json")
@@ -83,16 +94,86 @@ def resolve_secret(value):
     return value or ""
 
 
-def load_accounts():
+def load_config():
     if not os.path.exists(CONFIG):
         raise ConfigError(
             "accounts.json not found - run `python3 metamux.py init` first")
     with open(CONFIG, encoding="utf-8") as f:
-        data = json.load(f)
+        return json.load(f)
+
+
+def load_accounts():
+    data = load_config()
     accounts = data.get("accounts")
     if not isinstance(accounts, dict) or not accounts:
         raise ConfigError("accounts.json: 'accounts' must be a non-empty object")
     return accounts
+
+
+DEFAULT_SCENARIO = {"name": "default", "source": "queue"}
+
+
+def resolve_scenario(name=None):
+    """A scenario profile from accounts.json ("scenarios"), or the default.
+
+    No "scenarios" key means one implicit scenario: the plain JSON-file
+    queue in queue/ - exactly how MetaMux has always run. A named scenario
+    picks a source ("queue" or "supabase_table"), its own queue folders,
+    and optionally an "accounts" allowlist so a scenario can only publish
+    through its own brand's accounts. When scenarios exist, a bare
+    `run`/`loop` refuses to guess and asks for one by name - silently
+    publishing the wrong brand's queue is worse than stopping.
+    """
+    data = load_config()
+    scenarios = data.get("scenarios") or {}
+    if not isinstance(scenarios, dict):
+        raise ConfigError("accounts.json: 'scenarios' must be an object")
+    if name is None:
+        if not scenarios:
+            return dict(DEFAULT_SCENARIO)
+        raise ConfigError("accounts.json defines scenarios - "
+                          "pick one: " + ", ".join(sorted(scenarios)))
+    raw = scenarios.get(name)
+    if raw is None:
+        raise ConfigError(
+            f"unknown scenario: {name!r} (configured: "
+            f"{', '.join(sorted(scenarios)) or 'none'})")
+    if not isinstance(raw, dict):
+        raise ConfigError(f"scenario {name!r} must be an object")
+    sc = dict(DEFAULT_SCENARIO)
+    sc.update(raw)
+    sc["name"] = name
+    source = sc.get("source", "queue")
+    if source not in ("queue", "supabase_table"):
+        raise ConfigError(f"scenario {name!r}: unknown source {source!r} "
+                          f"(want 'queue' or 'supabase_table')")
+    if source == "supabase_table" and not isinstance(sc.get("table"), dict):
+        raise ConfigError(f"scenario {name!r}: a 'supabase_table' source "
+                          f"needs a 'table' block")
+    return sc
+
+
+def scenario_dirs(scenario):
+    """(queue, done, failed) folders for a scenario (queue source)."""
+    def _dir(key, default):
+        value = scenario.get(key)
+        if not value:
+            return default
+        return value if os.path.isabs(value) else os.path.join(BASE, value)
+    return (_dir("queue_dir", QUEUE), _dir("done_dir", DONE),
+            _dir("failed_dir", FAILED))
+
+
+def check_target_allowed(scenario, target):
+    """A scenario with an "accounts" allowlist may only use those aliases."""
+    allowed = scenario.get("accounts")
+    if not allowed:
+        return
+    kind, _, alias = target.partition(":")
+    if kind != "dryrun" and alias not in allowed:
+        raise JobError(f"scenario {scenario['name']!r} may only use "
+                       f"accounts {sorted(allowed)} - "
+                       f"target {target!r} is not allowed")
 
 
 def get_account(alias):
@@ -231,9 +312,78 @@ def rupload_binary(upload_url, token, data):
 
 # ------------------------------------------------------------------ queue util
 
-def ensure_dirs():
-    for d in (QUEUE, DONE, FAILED, LOGS):
+def ensure_dirs(*dirs):
+    for d in (dirs or (QUEUE, DONE, FAILED, LOGS)):
         os.makedirs(d, exist_ok=True)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class ScenarioLock:
+    """One daemon per scenario: a pid lock file, reclaimed when stale.
+
+    Two daemons publishing for the same brand double-post - that is the
+    failure Dino's TNI procedure guards against, so the guard lives in
+    the code, not just in the procedure. A lock whose pid is dead (the
+    host was replaced, the daemon crashed) is reclaimed; a lock whose
+    pid is alive makes run_once() skip the round and loop() stop.
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self.path = os.path.join(LOCKS, f".metamux-{name}.lock")
+        self.fd = None
+
+    def acquire(self):
+        ensure_dirs(LOCKS)
+        for _ in range(2):
+            try:
+                self.fd = os.open(self.path,
+                                  os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, str(os.getpid()).encode())
+                return True
+            except FileExistsError:
+                try:
+                    with open(self.path, encoding="utf-8") as f:
+                        pid = int(f.read().strip())
+                except Exception:
+                    pid = None
+                if pid and _pid_alive(pid):
+                    return False
+                try:
+                    os.remove(self.path)
+                except FileNotFoundError:
+                    pass
+        return False
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            try:
+                os.remove(self.path)
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self):
+        if not self.acquire():
+            raise JobError(f"scenario {self.name!r} is already running "
+                           f"(lock held by a live daemon)")
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
 
 
 def log(line):
@@ -636,14 +786,242 @@ def dispatch(target, job):
     return fn(job, alias)
 
 
+# ------------------------------------------------------------------ supabase table source
+
+def supabase_rest(table_cfg, method, path, query=None, body=None):
+    """One PostgREST call (Supabase table API), dependency-free urllib."""
+    base = resolve_secret(table_cfg.get("supabase_url", ""))
+    key = resolve_secret(table_cfg.get("supabase_key", ""))
+    if not base or not key:
+        raise ConfigError("supabase_table source needs 'supabase_url' and "
+                          "'supabase_key' (literal or 'env:VAR_NAME')")
+    url = base.rstrip("/") + "/rest/v1/" + path.lstrip("/")
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        url, data=data, method=method,
+        headers={"apikey": key, "Authorization": f"Bearer {key}",
+                 "Content-Type": "application/json",
+                 "Prefer": "return=representation"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode("utf-8"))
+            msg = str(payload.get("message", payload))
+        except Exception:
+            msg = f"HTTP {e.code}"
+        if e.code == 429 or e.code >= 500:
+            raise TransientError(f"supabase {method} {path}: {msg}")
+        raise JobError(f"supabase {method} {path}: {msg}")
+    except urllib.error.URLError as e:
+        raise TransientError(f"supabase network error: {e.reason}")
+
+
+TABLE_CHANNELS = {"ig": "ig", "page": "page", "threads": "threads"}
+
+
+def table_config(scenario):
+    """A table source's settings, with the tni_content vocabulary as default."""
+    cfg = dict(scenario.get("table") or {})
+    cfg.setdefault("table", "tni_content")
+    cfg.setdefault("assets_table", "tni_content_assets")
+    cfg.setdefault("pending", "antri")
+    cfg.setdefault("scheduled", "scheduled")
+    cfg.setdefault("live", "live")
+    cfg.setdefault("failed", "reschedule")
+    cfg.setdefault("channel_map", dict(TABLE_CHANNELS))
+    return cfg
+
+
+def resolve_media_url(item, base_url):
+    """A media item as a public URL: already a URL, or a storage path
+    resolved against the scenario's media_base_url."""
+    item = str(item)
+    if is_url(item):
+        return item
+    if not base_url:
+        raise JobError("table row media is a storage path, not a public URL, "
+                       "and the scenario sets no 'media_base_url': " + item)
+    return base_url.rstrip("/") + "/" + item.lstrip("/")
+
+
+def fetch_table_rows(cfg):
+    """Pending rows whose publish_at is due, oldest first."""
+    now = datetime.now(timezone.utc).isoformat()
+    rows = supabase_rest(cfg, "GET", cfg["table"], query={
+        "select": "id,target,caption,media_path,publish_at,format,channels",
+        "status": f"eq.{cfg['pending']}",
+        "publish_at": f"lte.{now}",
+        "order": "publish_at.asc",
+        "limit": "50",
+    })
+    if not isinstance(rows, list):
+        raise JobError(f"supabase table {cfg['table']!r} returned no list")
+    return rows
+
+
+def fetch_table_assets(cfg, content_id):
+    rows = supabase_rest(cfg, "GET", cfg["assets_table"], query={
+        "select": "media_path,media_type,channel,slide_no",
+        "content_id": f"eq.{content_id}",
+        "order": "slide_no.asc",
+    })
+    return rows if isinstance(rows, list) else []
+
+
+def claim_table_row(cfg, row_id):
+    """pending -> scheduled, only if the row is still pending (compare-and-swap).
+
+    Returns True when this daemon won the claim. A second daemon - or Dino
+    building the job by hand - flips the status first, and then this call
+    updates zero rows, so the row is skipped instead of published twice.
+    """
+    out = supabase_rest(cfg, "PATCH", cfg["table"], query={
+        "id": f"eq.{row_id}",
+        "status": f"eq.{cfg['pending']}",
+    }, body={"status": cfg["scheduled"],
+             "updated_at": datetime.now(timezone.utc).isoformat()})
+    return bool(out)
+
+
+def set_table_row_status(cfg, row_id, status):
+    supabase_rest(cfg, "PATCH", cfg["table"], query={"id": f"eq.{row_id}"},
+                  body={"status": status,
+                        "updated_at": datetime.now(timezone.utc).isoformat()})
+
+
+class SkipRow(Exception):
+    """A row this daemon will not publish. back_to_pending=True means
+    another scenario may own it (leave it for that daemon); False means
+    the row itself is wrong and a human has to look at it."""
+
+    def __init__(self, reason, back_to_pending=True):
+        super().__init__(reason)
+        self.back_to_pending = back_to_pending
+
+
+def row_to_job(row, assets, scenario, cfg):
+    """A table row (+ its assets) as a MetaMux job.
+
+    Raises SkipRow for rows this scenario must not publish. Media comes
+    from the assets table (slide order; an asset tagged with a channel
+    only goes out when that channel is in the row's channels) and falls
+    back to the row's own media_path. Channels map to targets through
+    the scenario's channel_map; a channel with no mapping (X goes via
+    Buffer, not MetaMux) skips the row for a human to route.
+    """
+    alias = scenario.get("account_alias")
+    if not alias:
+        raise ConfigError(f"scenario {scenario['name']!r}: a "
+                          f"'supabase_table' source needs 'account_alias'")
+    target = row.get("target")
+    if target and target != alias:
+        raise SkipRow(f"row target {target!r} is not this scenario's "
+                      f"account {alias!r}", back_to_pending=True)
+    channels = row.get("channels") or []
+    channel_map = cfg.get("channel_map") or dict(TABLE_CHANNELS)
+    targets = []
+    for ch in channels:
+        kind = channel_map.get(ch)
+        if kind is None:
+            raise SkipRow(f"channel {ch!r} has no mapping in this scenario",
+                          back_to_pending=False)
+        targets.append(f"{kind}:{alias}")
+    if not targets:
+        raise SkipRow("row has no channels", back_to_pending=False)
+    base_url = resolve_secret(cfg.get("media_base_url", ""))
+    media = []
+    for asset in assets:
+        ch = asset.get("channel")
+        if ch and ch not in channels:
+            continue
+        media.append(resolve_media_url(asset.get("media_path", ""), base_url))
+    if not media and row.get("media_path"):
+        media.append(resolve_media_url(row["media_path"], base_url))
+    return {"id": f"table-{row['id']}",
+            "caption": row.get("caption", ""),
+            "media": media,
+            "targets": targets,
+            "publish_at": row.get("publish_at"),
+            "format": row.get("format") or "feed",
+            "status": "approved",
+            "attempts": 0,
+            "source_row": str(row.get("id"))}
+
+
+_TABLE_BLOCKED = {}
+
+
+def run_table_scenario(scenario, cfg):
+    """Publish every due pending row of a table scenario.
+
+    Status flow mirrors the TNI procedure: pending -> scheduled (claimed)
+    -> live on success. A JobError marks the row failed ("reschedule") so
+    a human looks at it - the row is never lost. A TransientError (rate
+    limit, Supabase down) puts the row back to pending and backs it off
+    in-memory for 15 minutes, so the next round retries it. Rows whose
+    status is already "scheduled" are never touched: that is Dino's
+    "job built, will publish by hand" state.
+    """
+    now = datetime.now(timezone.utc)
+    for row in fetch_table_rows(cfg):
+        row_id = str(row.get("id"))
+        key = (scenario["name"], row_id)
+        blocked_until = _TABLE_BLOCKED.get(key)
+        if blocked_until and blocked_until > now:
+            continue
+        _TABLE_BLOCKED.pop(key, None)
+        if not claim_table_row(cfg, row_id):
+            log(f"TABLE SKIP row={row_id} already claimed")
+            continue
+        try:
+            assets = fetch_table_assets(cfg, row_id)
+            job = row_to_job(row, assets, scenario, cfg)
+            for target in job["targets"]:
+                check_target_allowed(scenario, target)
+            results = publish_job(job)
+        except SkipRow as e:
+            set_table_row_status(
+                cfg, row_id, cfg["pending"] if e.back_to_pending
+                else cfg["failed"])
+            log(f"TABLE SKIP row={row_id} {e}")
+            print(f"[table] {row_id}: skipped ({e})")
+            continue
+        except TransientError as e:
+            set_table_row_status(cfg, row_id, cfg["pending"])
+            _TABLE_BLOCKED[key] = now + timedelta(
+                minutes=TRANSIENT_BACKOFF_MIN)
+            log(f"TABLE BLOCKED row={row_id} {e}")
+            print(f"[table] {row_id}: {e} "
+                  f"(retry in {TRANSIENT_BACKOFF_MIN} min)")
+            continue
+        except JobError as e:
+            set_table_row_status(cfg, row_id, cfg["failed"])
+            log(f"TABLE FAIL row={row_id} {e}")
+            print(f"[table] {row_id}: FAILED -> {cfg['failed']}: {e}")
+            continue
+        set_table_row_status(cfg, row_id, cfg["live"])
+        log(f"TABLE OK row={row_id} -> {results}")
+        print(f"[table] {row_id}: OK {results}")
+
+
 # ------------------------------------------------------------------ runner
 
-def process(path, job):
+def publish_job(job):
+    """Publish one job to all its targets; return {target: post_id}."""
+    results = {}
+    for target in job.get("targets", []):
+        results[target] = dispatch(target, job)
+    return results
+
+
+def process(path, job, done_dir=DONE, failed_dir=FAILED):
     jid = job.get("id", os.path.basename(path))
     try:
-        results = {}
-        for target in job.get("targets", []):
-            results[target] = dispatch(target, job)
+        results = publish_job(job)
     except TransientError as e:
         job["last_error"] = str(e)
         job["blocked_until"] = (
@@ -658,7 +1036,7 @@ def process(path, job):
         job["last_error"] = str(e)
         log(f"FAIL job={jid} attempts={job['attempts']} {e}")
         if job["attempts"] >= MAX_ATTEMPTS:
-            save_job(os.path.join(FAILED, os.path.basename(path)), job)
+            save_job(os.path.join(failed_dir, os.path.basename(path)), job)
             os.remove(path)
             print(f"[run] {jid}: FAILED {job['attempts']}x -> failed/")
         else:
@@ -669,19 +1047,19 @@ def process(path, job):
                      "post_ids": results}
     job.pop("blocked_until", None)
     job.pop("last_error", None)
-    save_job(os.path.join(DONE, os.path.basename(path)), job)
+    save_job(os.path.join(done_dir, os.path.basename(path)), job)
     os.remove(path)
     log(f"OK job={jid} -> {results}")
     print(f"[run] {jid}: OK {results}")
 
 
-def run_once():
-    ensure_dirs()
+def _run_queue_round(scenario, queue_dir, done_dir, failed_dir):
+    ensure_dirs(queue_dir, done_dir, failed_dir, LOGS)
     now = datetime.now(timezone.utc)
-    for name in sorted(os.listdir(QUEUE)):
+    for name in sorted(os.listdir(queue_dir)):
         if not name.endswith(".json"):
             continue
-        path = os.path.join(QUEUE, name)
+        path = os.path.join(queue_dir, name)
         try:
             job = load_job(path)
         except Exception as e:  # a corrupt file must not kill the round
@@ -702,14 +1080,52 @@ def run_once():
             job["attempts"] = int(job.get("attempts", 0)) + 1
             job["last_error"] = f"invalid publish_at: {e}"
             if job["attempts"] >= MAX_ATTEMPTS:
-                save_job(os.path.join(FAILED, name), job)
+                save_job(os.path.join(failed_dir, name), job)
                 os.remove(path)
             else:
                 save_job(path, job)
             continue
         if due > now:
             continue
-        process(path, job)
+        try:
+            for target in job.get("targets", []):
+                check_target_allowed(scenario, target)
+        except JobError as e:
+            job["attempts"] = int(job.get("attempts", 0)) + 1
+            job["last_error"] = str(e)
+            log(f"FAIL job={job.get('id', name)} attempts={job['attempts']} {e}")
+            if job["attempts"] >= MAX_ATTEMPTS:
+                save_job(os.path.join(failed_dir, name), job)
+                os.remove(path)
+                print(f"[run] {job.get('id', name)}: FAILED "
+                      f"{job['attempts']}x -> failed/")
+            else:
+                save_job(path, job)
+                print(f"[run] {job.get('id', name)}: failed "
+                      f"(attempt {job['attempts']}): {e}")
+            continue
+        process(path, job, done_dir, failed_dir)
+
+
+def _run_round(scenario):
+    if scenario.get("source") == "supabase_table":
+        run_table_scenario(scenario, table_config(scenario))
+        return
+    queue_dir, done_dir, failed_dir = scenario_dirs(scenario)
+    _run_queue_round(scenario, queue_dir, done_dir, failed_dir)
+
+
+def run_once(scenario_name=None):
+    scenario = resolve_scenario(scenario_name)
+    lock = ScenarioLock(scenario["name"])
+    if not lock.acquire():
+        print(f"[run] scenario {scenario['name']!r} is already running "
+              f"(lock held) - skipped")
+        return
+    try:
+        _run_round(scenario)
+    finally:
+        lock.release()
 
 
 # ------------------------------------------------------------------ commands
@@ -759,14 +1175,26 @@ def cmd_add(src):
     return 0
 
 
-def cmd_list():
-    ensure_dirs()
+def cmd_list(scenario_name=None):
+    scenario = resolve_scenario(scenario_name)
+    if scenario.get("source") == "supabase_table":
+        cfg = table_config(scenario)
+        rows = fetch_table_rows(cfg)
+        print(f"scenario {scenario['name']!r} (table {cfg['table']}): "
+              f"{len(rows)} due pending row(s)")
+        for row in rows:
+            print(f"{row.get('id')}\t{row.get('status') if 'status' in row else cfg['pending']}\t"
+                  f"{row.get('publish_at')}\t{row.get('channels')}\t"
+                  f"{row.get('format')}")
+        return 0
+    queue_dir, done_dir, failed_dir = scenario_dirs(scenario)
+    ensure_dirs(queue_dir, done_dir, failed_dir, LOGS)
     rows = []
-    for name in sorted(os.listdir(QUEUE)):
+    for name in sorted(os.listdir(queue_dir)):
         if not name.endswith(".json"):
             continue
         try:
-            j = load_job(os.path.join(QUEUE, name))
+            j = load_job(os.path.join(queue_dir, name))
         except Exception as e:
             rows.append(f"{name}\t<unreadable: {e}>")
             continue
@@ -774,8 +1202,8 @@ def cmd_list():
                     f"{j.get('targets')}\tattempts={j.get('attempts', 0)}")
     print("id\tstatus\tpublish_at\ttargets\tattempts")
     print("\n".join(rows) if rows else "(queue is empty)")
-    done_n = len([f for f in os.listdir(DONE) if f.endswith(".json")])
-    fail_n = len([f for f in os.listdir(FAILED) if f.endswith(".json")])
+    done_n = len([f for f in os.listdir(done_dir) if f.endswith(".json")])
+    fail_n = len([f for f in os.listdir(failed_dir) if f.endswith(".json")])
     print(f"done={done_n} failed={fail_n}")
     return 0
 
@@ -808,14 +1236,24 @@ def cmd_check():
     return status
 
 
-def cmd_loop():
-    print(f"[loop] MetaMux running, one round every 60s. pid={os.getpid()}")
-    while True:
-        try:
-            run_once()
-        except Exception as e:
-            print(f"[loop] round error: {e}")
-        time.sleep(60)
+def cmd_loop(scenario_name=None):
+    scenario = resolve_scenario(scenario_name)
+    lock = ScenarioLock(scenario["name"])
+    if not lock.acquire():
+        print(f"[loop] scenario {scenario['name']!r} is already running "
+              f"(lock held) - not starting a second daemon")
+        return 1
+    print(f"[loop] MetaMux running scenario {scenario['name']!r}, "
+          f"one round every 60s. pid={os.getpid()}")
+    try:
+        while True:
+            try:
+                _run_round(scenario)
+            except Exception as e:
+                print(f"[loop] round error: {e}")
+            time.sleep(60)
+    finally:
+        lock.release()
 
 
 def main(argv):
@@ -823,22 +1261,27 @@ def main(argv):
         print(__doc__)
         return 1
     cmd = argv[1]
-    if cmd == "init":
-        return cmd_init()
-    if cmd == "add":
-        if len(argv) < 3:
-            print("usage: metamux.py add <job.json>")
-            return 1
-        return cmd_add(argv[2])
-    if cmd == "list":
-        return cmd_list()
-    if cmd == "run":
-        run_once()
-        return 0
-    if cmd == "loop":
-        return cmd_loop()
-    if cmd == "check":
-        return cmd_check()
+    arg = argv[2] if len(argv) > 2 else None
+    try:
+        if cmd == "init":
+            return cmd_init()
+        if cmd == "add":
+            if len(argv) < 3:
+                print("usage: metamux.py add <job.json>")
+                return 1
+            return cmd_add(argv[2])
+        if cmd == "list":
+            return cmd_list(arg)
+        if cmd == "run":
+            run_once(arg)
+            return 0
+        if cmd == "loop":
+            return cmd_loop(arg)
+        if cmd == "check":
+            return cmd_check()
+    except ConfigError as e:
+        print(f"CONFIG: {e}")
+        return 1
     print(f"unknown command: {cmd}")
     print(__doc__)
     return 1
