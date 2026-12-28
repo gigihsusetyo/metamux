@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.4 - 2026-12-28
+
+- **Threads carousel** - a Threads job with 2-20 media now publishes a
+  real carousel (child containers with `is_carousel_item=true`, each
+  waited to FINISHED, then a `CAROUSEL` parent carrying the caption),
+  instead of posting only the first media and silently dropping the
+  rest. In a `thread_posts` chain the carousel is the first post and
+  the following posts stay text replies. Single-media and text jobs
+  are unchanged; over-20 and non-URL media are rejected before any
+  API call, so no orphan children are created.
+
 ## v2.3 - 2026-12-02
 
 - **Scenarios** - one install can serve several publishing setups, via a

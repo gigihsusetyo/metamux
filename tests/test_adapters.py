@@ -10,6 +10,8 @@ tests assert that each job shape produces the right API calls:
   - IG local file     -> rejected with JobError before any API call
   - Threads text      -> TEXT container
   - Threads video     -> VIDEO container with video_url
+  - Threads carousel  -> child containers + CAROUSEL parent (video child ok);
+                         in a thread chain the carousel is the first post
   - IG story image    -> STORIES container, no caption attached
   - IG story video    -> STORIES container with video_url
   - Page story photo  -> unpublished photo upload, then photo_stories
@@ -181,6 +183,59 @@ def main():
     c = creates("threads")
     check("threads image stays IMAGE",
           c[0][3].get("media_type") == "IMAGE")
+
+    # Threads carousel: child per item (no text), then CAROUSEL parent
+    # carrying the caption, children in job order
+    CALLS.clear()
+    out = mm.publish_threads(
+        job(media=["https://x.test/first.jpg",
+                   "https://x.test/second.jpg"]), "main")
+    c = creates("threads")
+    check("threads carousel publishes", out == "threads-published")
+    check("threads carousel makes 2 children + 1 parent", len(c) == 3)
+    check("threads carousel children are carousel items without text",
+          all(x[3].get("is_carousel_item") == "true"
+              and "text" not in x[3] for x in c[:2]))
+    check("threads carousel children keep job order",
+          [x[3].get("image_url") for x in c[:2]] ==
+          ["https://x.test/first.jpg", "https://x.test/second.jpg"])
+    check("threads carousel parent carries the caption",
+          c[2][3].get("media_type") == "CAROUSEL"
+          and c[2][3].get("text") == "hello"
+          and c[2][3].get("children") ==
+          "threads-container,threads-container")
+
+    # Threads carousel with a video child uses VIDEO + video_url
+    CALLS.clear()
+    mm.publish_threads(job(media=["https://x.test/a.jpg",
+                                  "https://x.test/b.mp4"]), "main")
+    c = creates("threads")
+    check("threads carousel video child uses VIDEO + video_url",
+          c[1][3].get("media_type") == "VIDEO"
+          and c[1][3].get("video_url") == "https://x.test/b.mp4"
+          and c[1][3].get("is_carousel_item") == "true")
+
+    # Threads carousel over 20 media rejected before any call
+    CALLS.clear()
+    try:
+        mm.publish_threads(
+            job(media=[f"https://x.test/{i}.jpg" for i in range(21)]),
+            "main")
+        raise SystemExit("threads 21-media carousel was NOT rejected")
+    except mm.JobError:
+        check("threads 21-media carousel rejected with JobError", True)
+    check("threads 21-media carousel made no API calls", len(CALLS) == 0)
+
+    # Threads carousel with a local file rejected before any call
+    CALLS.clear()
+    try:
+        mm.publish_threads(job(media=["https://x.test/a.jpg",
+                                      "/tmp/second.jpg"]), "main")
+        raise SystemExit("threads carousel local file was NOT rejected")
+    except mm.JobError:
+        check("threads carousel local file rejected with JobError", True)
+    check("threads carousel local file made no API calls",
+          len(CALLS) == 0)
 
     # IG story, image: STORIES container, and NO caption attached
     CALLS.clear()
@@ -364,6 +419,25 @@ def main():
           c[0][3].get("image_url") == "https://x.test/p.png"
           and "image_url" not in c[1][3]
           and c[1][3].get("media_type") == "TEXT")
+
+    # Chain with 2+ media: first post is a carousel, replies stay text
+    fake = FakeThreads()
+    mm.threads_api = fake
+    CALLS.clear()
+    out = mm.publish_threads(
+        job(thread_posts=["One", "Two"],
+            media=["https://x.test/a.jpg", "https://x.test/b.jpg"]),
+        "main")
+    c = creates("threads")
+    check("threads chain carousel returns 2 post ids", len(out) == 2)
+    check("threads chain carousel first post is CAROUSEL parent",
+          c[2][3].get("media_type") == "CAROUSEL"
+          and c[2][3].get("text") == "One"
+          and len(c[2][3].get("children", "").split(",")) == 2)
+    check("threads chain carousel reply is text chained to carousel",
+          c[3][3].get("media_type") == "TEXT"
+          and c[3][3].get("reply_to_id") == out[0]
+          and fake.reply_of[out[1]] == out[0])
 
     # Mid-chain failure: job fails, progress saved; retry resumes, no dupes
     fake = FakeThreads()

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""MetaMux 2.3 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
+"""MetaMux 2.4 - a tiny, dependency-free, multi-account scheduler for Meta platforms.
+
+v2.4 adds Threads carousels: a Threads job with 2-20 media publishes a
+real carousel (child containers, then a CAROUSEL parent carrying the
+caption) instead of posting only the first media. In a thread_posts
+chain the carousel is the first post and the rest stay text replies.
 
 v2.3 adds scenarios: one install can serve several publishing setups.
 A scenario picks a source - the classic JSON-file queue ("queue", the
@@ -638,20 +643,48 @@ def publish_ig(job, alias):
 def _threads_publish_one(user_id, token, text, media, reply_to_id=None):
     """Create and publish one Threads post; return the published post id.
 
-    Only the first media item is used (a public URL), exactly as Threads
-    posts have always worked here. reply_to_id chains the new post as a
-    reply to an already-published post.
+    No media is a text post, one media item (a public URL) an image or
+    video post, and 2-20 media a real carousel: one child container per
+    item with is_carousel_item=true and no text, each waited to
+    FINISHED, then a parent container with media_type=CAROUSEL and
+    children=<child ids>; the caption lives on the parent, never on the
+    children. Media over the 20-item carousel limit, or not a public
+    URL, is rejected before any API call, so no orphan children are
+    created. reply_to_id chains the new post as a reply to an
+    already-published post (on the carousel parent, for a carousel).
     """
-    video = False
-    if media:
-        item = str(media[0])
+    media = [str(item) for item in (media or [])]
+    if len(media) > 20:
+        raise JobError("threads: carousel holds at most 20 media, "
+                       f"job has {len(media)}")
+    for item in media:
         if not is_url(item):
             raise JobError("threads: media must be a public URL: " + item)
+
+    def item_params(item):
         if is_video_url(item):
-            params = {"media_type": "VIDEO", "video_url": item, "text": text}
-            video = True
-        else:
-            params = {"media_type": "IMAGE", "image_url": item, "text": text}
+            return {"media_type": "VIDEO", "video_url": item}
+        return {"media_type": "IMAGE", "image_url": item}
+
+    video = False
+    if len(media) >= 2:
+        child_ids = []
+        for item in media:
+            params = item_params(item)
+            params["is_carousel_item"] = "true"
+            child = threads_api(f"{user_id}/threads", token, params)
+            if params["media_type"] == "VIDEO":
+                _wait_container(threads_api, token, child["id"], "status",
+                                tries=60, delay=5)
+            else:
+                _wait_container(threads_api, token, child["id"], "status")
+            child_ids.append(str(child["id"]))
+        params = {"media_type": "CAROUSEL",
+                  "children": ",".join(child_ids), "text": text}
+    elif media:
+        params = item_params(media[0])
+        params["text"] = text
+        video = params["media_type"] == "VIDEO"
     else:
         params = {"media_type": "TEXT", "text": text}
     if reply_to_id:
@@ -732,7 +765,8 @@ def publish_threads(job, alias):
     publishes a thread - see _publish_threads_chain. A single-item list
     behaves like a plain text post with that text. Without the field,
     "caption" is the post text, as before. Media attaches to the first
-    post of a thread; the following posts are text replies.
+    post of a thread - 2-20 items make that first post a carousel -
+    and the following posts are text replies.
     """
     acc = get_account(alias)
     user_id = acc.get("threads_user_id")
